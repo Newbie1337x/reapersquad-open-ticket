@@ -13,6 +13,8 @@ RUN npm install
 # Copy app source
 COPY --chown=node:node . .
 
+EXPOSE 3005
+
 ENV NODE_ENV=production
 
 # Run as the built-in non-root node user

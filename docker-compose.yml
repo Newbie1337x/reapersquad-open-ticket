@@ -1,0 +1,11 @@
+services:
+  open-ticket:
+    build: .
+    container_name: open-ticket-bot
+    ports:
+      - "3005:3005"
+    environment:
+      - SPRING_BOOT_URL=${SPRING_BOOT_URL:-http://localhost:8080/api/v1/webhooks/discord}
+      - APP_API_KEY=${APP_API_KEY:-test-key-123}
+      - BRIDGE_PORT=${BRIDGE_PORT:-3005}
+    restart: unless-stopped

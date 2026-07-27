@@ -314,7 +314,13 @@ const main = async () => {
             "GuildMembers",
             "MessageContent",
             "GuildWebhooks",
-            "GuildInvites"
+            "GuildInvites",
+            // Required so the account-panel-bridge plugin can forward
+            // Discord "typingStart" events to the orchestrator; without it
+            // Discord never emits the event to this client, so the panel
+            // never shows "…is typing" for customer messages.
+            "GuildMessageTyping",
+            "DirectMessageTyping"
         )
 
         //add privileged intents (required for transcripts)
