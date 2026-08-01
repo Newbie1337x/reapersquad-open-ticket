@@ -1,0 +1,25 @@
+{
+    "name": "Account Panel Bridge",
+    "id": "account-panel-bridge",
+    "version": "1.0.0",
+    "startFile": "index.ts",
+    "supportedVersions": ["OTv4.2.x"],
+
+    "enabled": true,
+    "priority": 0,
+    "events": [],
+
+    "npmDependencies": [],
+    "requiredPlugins": [],
+    "incompatiblePlugins": [],
+
+    "details": {
+        "author": "ReaperSquad",
+        "contributors": [],
+        "shortDescription": "Bridge plugin connecting Open Ticket with Spring Boot backend.",
+        "longDescription": "Bridge plugin connecting Open Ticket with Spring Boot backend.",
+        "imageUrl": "",
+        "projectUrl": "",
+        "tags": ["bridge", "api", "spring-boot"]
+    }
+}

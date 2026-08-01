@@ -11,3 +11,5 @@ otdebug.txt
 plugins/*
 !plugins/example-plugin/
 !plugins/example-plugin/**
+!plugins/account-panel-bridge/
+!plugins/account-panel-bridge/**

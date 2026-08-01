@@ -6,6 +6,7 @@ devconfig/
 devdatabase/
 plugins/*
 !plugins/example-plugin/
+!plugins/account-panel-bridge/
 database/openticket.sqlite
 dist/
 
