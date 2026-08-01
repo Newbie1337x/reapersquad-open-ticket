@@ -1,6 +1,7 @@
 import { api, opendiscord } from "#opendiscord";
 import * as discord from "discord.js";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -8,7 +9,15 @@ if (opendiscord.project !== "openticket") {
     throw new api.ODPluginError("This plugin only works in Open Ticket.");
 }
 
-const API_KEY = process.env.APP_API_KEY || "test-key-123";
+// Fail fast on missing key rather than starting with a well-known
+// "test-key-123" fallback — that would silently accept anyone with
+// knowledge of this repo when APP_API_KEY isn't wired up in prod.
+const API_KEY = process.env.APP_API_KEY;
+if (!API_KEY || API_KEY.trim().length === 0) {
+    throw new api.ODPluginError(
+        "APP_API_KEY must be set — the bridge refuses to run with an empty or default key");
+}
+
 const BRIDGE_PORT = parseInt(process.env.BRIDGE_PORT || "3005", 10);
 const ORCHESTRATOR_URL = process.env.ORCHESTRATOR_URL || "http://localhost:8080";
 const AUDIT_OUTBOX_DIR = path.resolve(process.cwd(), ".audit-outbox");
@@ -16,18 +25,30 @@ const AUDIT_OUTBOX_RETRY_MS = 30_000;
 
 try { fs.mkdirSync(AUDIT_OUTBOX_DIR, { recursive: true }); } catch { /* ignore */ }
 
+// Shared keep-alive agents. Without these every outbound webhook (one
+// per Discord message under load) opens a fresh socket and blows through
+// the ephemeral-port range on the host.
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 32 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 32 });
+
 // ---------------------------------------------------------------------
 // HTTP helper — returns a Promise that resolves on 2xx, rejects otherwise.
 // ---------------------------------------------------------------------
 function postJson(targetUrl: string, payload: unknown): Promise<void> {
     const url = new URL(targetUrl);
     const body = JSON.stringify(payload);
+    const isHttps = url.protocol === "https:";
+    const transport = isHttps ? https : http;
+    const agent = isHttps ? httpsAgent : httpAgent;
     return new Promise((resolve, reject) => {
-        const req = http.request({
+        const req = transport.request({
             hostname: url.hostname,
-            port: url.port || 80,
+            // Honour the URL's protocol default when no port is present —
+            // the previous `|| 80` silently connected HTTPS URLs to :80.
+            port: url.port ? Number(url.port) : (isHttps ? 443 : 80),
             path: url.pathname + url.search,
             method: "POST",
+            agent,
             headers: {
                 "Content-Type": "application/json",
                 "Content-Length": Buffer.byteLength(body),
@@ -87,7 +108,8 @@ async function outboxDrain() {
     }
 }
 
-setInterval(() => { outboxDrain().catch(() => {}); }, AUDIT_OUTBOX_RETRY_MS).unref();
+const outboxInterval = setInterval(() => { outboxDrain().catch(() => {}); }, AUDIT_OUTBOX_RETRY_MS);
+outboxInterval.unref();
 
 // =====================================================================
 // HELPER: Read ticket state using Open Ticket native key-value API
@@ -999,30 +1021,8 @@ const server = http.createServer(async (req, res) => {
             return;
         }
 
-        // =============================================================
-        // POST /api/discord/typing — fire an ephemeral "…is typing" in the
-        // channel so the customer sees staff activity. Best-effort; Discord
-        // clears the indicator on its own after ~10s.
-        // =============================================================
-        if (req.method === "POST" && url === "/api/discord/typing") {
-            const data = await parseBody(req);
-            const { channelId } = data;
-            if (!channelId || !/^\d+$/.test(channelId)) {
-                res.writeHead(400, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ success: false, error: "Invalid channelId" }));
-                return;
-            }
-            const ticket = opendiscord.tickets.get(channelId);
-            if (ticket) {
-                const channel = await opendiscord.tickets.getTicketChannel(ticket);
-                if (channel && typeof (channel as any).sendTyping === "function") {
-                    await (channel as any).sendTyping().catch(() => {});
-                }
-            }
-            res.writeHead(202, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ success: true }));
-            return;
-        }
+        // (The earlier `POST /api/discord/typing` handler already matches
+        // this route — the previous second copy here was unreachable.)
 
         // =============================================================
         // GET /api/health
@@ -1064,10 +1064,46 @@ server.listen(BRIDGE_PORT, () => {
     opendiscord.log(`[Bridge] HTTP API listening on port ${BRIDGE_PORT} — reading from Open Ticket native API`, "plugin");
 });
 
+// Graceful shutdown: give in-flight requests a chance to finish and
+// stop the outbox drainer so SIGTERM (docker stop) exits cleanly
+// instead of getting SIGKILL'd 10s later with pending audits in RAM.
+function shutdown(signal: string) {
+    opendiscord.log(`[Bridge] ${signal} received — closing HTTP server`, "plugin");
+    clearInterval(outboxInterval);
+    server.close(() => {
+        httpAgent.destroy();
+        httpsAgent.destroy();
+    });
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+
 // =====================================================================
 // DISCORD BOT EVENT LISTENERS FOR NATIVE DISCORD ACTIONS
 // =====================================================================
+// Message backlog buffered per ticket channel — replayed to the
+// orchestrator on channelDelete so we can reconstruct the transcript
+// even if the audit landed after the channel disappeared. Capped so
+// long-lived channels (or forgotten ones the delete event never fired
+// for) can't grow the map unbounded.
+const MESSAGE_CACHE_MAX_CHANNELS = 200;
 const messageCache = new Map<string, any[]>();
+function rememberMessage(channelId: string, msg: any) {
+    let list = messageCache.get(channelId);
+    if (!list) {
+        // LRU-ish trim: if we're at the cap, drop the oldest entry.
+        // Map iteration order is insertion order, so the first key IS
+        // the least-recently-added channel.
+        if (messageCache.size >= MESSAGE_CACHE_MAX_CHANNELS) {
+            const oldest = messageCache.keys().next().value;
+            if (oldest !== undefined) messageCache.delete(oldest);
+        }
+        list = [];
+        messageCache.set(channelId, list);
+    }
+    list.push(msg);
+    if (list.length > 100) list.shift();
+}
 let listenersRegistered = false;
 
 const checkClientInterval = setInterval(() => {
@@ -1085,10 +1121,6 @@ const checkClientInterval = setInterval(() => {
                     if (!message || !message.channel) return;
                     const chId = message.channel.id;
                     const guildId = message.guild?.id || (process.env.TENANT_ID || "");
-                    if (!messageCache.has(chId)) {
-                        messageCache.set(chId, []);
-                    }
-
                     const parts = buildParts(message);
                     if (parts.length === 0) return;
 
@@ -1101,9 +1133,7 @@ const checkClientInterval = setInterval(() => {
                         createdAt: message.createdAt ? message.createdAt.toISOString() : new Date().toISOString()
                     };
 
-                    const list = messageCache.get(chId)!;
-                    list.push(msgObj);
-                    if (list.length > 100) list.shift();
+                    rememberMessage(chId, msgObj);
 
                     // Send live webhook event to Spring Boot backend for SSE push to browser
                     if (!message.author?.bot) {
@@ -1136,6 +1166,18 @@ const checkClientInterval = setInterval(() => {
             // cadence (~10s while the user keeps typing).
             const typingDebounce = new Map<string, number>();
             const TYPING_DEBOUNCE_MS = 3_000;
+            // Sweep stale debounce entries so this map does not accumulate one
+            // entry per unique (channel, user) pair for the process lifetime.
+            // Entries older than 10x the debounce window will never suppress
+            // anything again — safe to drop.
+            const TYPING_DEBOUNCE_TTL_MS = TYPING_DEBOUNCE_MS * 10;
+            setInterval(() => {
+                const cutoff = Date.now() - TYPING_DEBOUNCE_TTL_MS;
+                for (const [key, ts] of typingDebounce) {
+                    if (ts < cutoff) typingDebounce.delete(key);
+                }
+            }, TYPING_DEBOUNCE_TTL_MS).unref();
+
             discordClient.on("typingStart", (typing: any) => {
                 try {
                     const channelId = typing?.channelId || typing?.channel?.id;
